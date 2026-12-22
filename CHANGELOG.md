@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Entries for releases before this file existed were generated from commit subjects.
 
+## [2.1.1] - 2026-12-22
+
+### Changed
+
+- Require `pyobs-core[full]>=2.54.0`
+
+### Fixed
+
+- Dome: `park()` aborts a hanging `init()` and closes the dome, and opening, closing and moving give up after 300 s
+- Dome: `init()` raises on a shutter error instead of returning as if it had succeeded
+- Dome: a failed or timed-out `init()`/`park()` no longer leaves the status at `INITIALIZING`/`PARKING`, which made later calls do nothing
+- Dome: `park()` ends a running azimuth move, and an azimuth can be commanded again after an aborted move
+
 ## [2.1.0] - 2026-11-11
 
 - Add `az_offset` (default 180.0, South-zero as before) to AlpacaTelescope and AlpacaDome; set it to 0.0 for drivers that report ASCOM North-zero azimuth
