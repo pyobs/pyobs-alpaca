@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Coroutine
 from typing import Any
 
 from pyobs.events import RoofClosingEvent, RoofOpenedEvent
@@ -10,7 +11,7 @@ from pyobs.modules import timeout
 from pyobs.modules.roof import BaseDome
 from pyobs.utils import exceptions as exc
 from pyobs.utils.enums import MotionStatus
-from pyobs.utils.parallel import event_wait
+from pyobs.utils.parallel import event_wait, run_abortable
 from pyobs.utils.threads import LockWithAbort
 
 from .device import DEVICE_INIT_KWARGS, OBJECT_SHARED_KWARGS, AlpacaDevice
@@ -19,6 +20,9 @@ log = logging.getLogger("pyobs")
 
 # ASCOM Alpaca ShutterState values (ICameraV3/IDomeV2 spec).
 _SHUTTER_STATUS = {0: "OPEN", 1: "CLOSED", 2: "OPENING", 3: "CLOSING", 4: "ERROR"}
+
+# seconds after which opening, closing or moving the dome is given up
+MOTION_TIMEOUT = 300.0
 
 
 class AlpacaDome(BaseDome, FollowMixin):
@@ -90,7 +94,21 @@ class AlpacaDome(BaseDome, FollowMixin):
             await self._change_motion_status(MotionStatus.UNKNOWN)
             raise exc.InitError("Could not open dome.")
 
-    @timeout(1200000)
+    async def _run_shutter_action(
+        self, action: Coroutine[Any, Any, None], aborted: exc.PyobsError, timed_out: exc.PyobsError
+    ) -> None:
+        """Run a shutter action until it is done, gets aborted or times out."""
+        try:
+            await run_abortable(action, self._abort_shutter, MOTION_TIMEOUT, aborted=aborted, timed_out=timed_out)
+        except (exc.InitAbortedError, exc.AbortedError):
+            # the command that took over sets the status
+            raise
+        except Exception:
+            # must not stay at INITIALIZING/PARKING, or the next call would return without doing anything
+            await self._change_motion_status(MotionStatus.UNKNOWN)
+            raise
+
+    @timeout(300)
     async def init(self, **kwargs: Any) -> None:
         """Open dome."""
 
@@ -101,34 +119,39 @@ class AlpacaDome(BaseDome, FollowMixin):
             return
 
         async with LockWithAbort(self._lock_shutter, self._abort_shutter):
-            log.info("Opening dome...")
-            await self._change_motion_status(MotionStatus.INITIALIZING)
+            await self._run_shutter_action(
+                self._open_dome(),
+                aborted=exc.InitAbortedError("Opening the dome was aborted by another command."),
+                timed_out=exc.InitError(f"Dome did not open within {MOTION_TIMEOUT:.0f}s."),
+            )
 
-            await self._send_open_dome()
-            time_attempt = time.time()
+    async def _open_dome(self) -> None:
+        """Open the shutter and wait until it is open."""
+        log.info("Opening dome...")
+        await self._change_motion_status(MotionStatus.INITIALIZING)
 
-            status = None
-            while status != 0:
-                if status == 4:
-                    log.error("Could not open dome.")
-                    await self._change_motion_status(MotionStatus.UNKNOWN)
-                    return
+        await self._send_open_dome()
+        time_attempt = time.time()
 
-                await event_wait(self._abort_shutter, 1)
-                try:
-                    status = await self._device.get("ShutterStatus")
-                    self._shutter = status
-                except ConnectionError:
-                    await self._change_motion_status(MotionStatus.UNKNOWN)
-                    raise exc.InitError("Could not open dome.")
+        status = None
+        while status != 0:
+            if status == 4:
+                raise exc.InitError("Could not open dome.")
 
-                if time.time() - time_attempt > 10:
-                    await self._send_open_dome()
-                    time_attempt = time.time()
+            await asyncio.sleep(1)
+            try:
+                status = await self._device.get("ShutterStatus")
+                self._shutter = status
+            except ConnectionError:
+                raise exc.InitError("Could not open dome.")
 
-            log.info("Dome opened.")
-            await self._change_motion_status(MotionStatus.POSITIONED)
-            await self.comm.send_event(RoofOpenedEvent())
+            if time.time() - time_attempt > 10:
+                await self._send_open_dome()
+                time_attempt = time.time()
+
+        log.info("Dome opened.")
+        await self._change_motion_status(MotionStatus.POSITIONED)
+        await self.comm.send_event(RoofOpenedEvent())
 
     async def _send_close_dome(self) -> None:
         """Send command to close dome."""
@@ -139,7 +162,7 @@ class AlpacaDome(BaseDome, FollowMixin):
             await self._change_motion_status(MotionStatus.UNKNOWN)
             raise exc.ParkError("Could not close dome.")
 
-    @timeout(1200000)
+    @timeout(300)
     async def park(self, **kwargs: Any) -> None:
         """Close dome."""
 
@@ -147,34 +170,43 @@ class AlpacaDome(BaseDome, FollowMixin):
             return
 
         async with LockWithAbort(self._lock_shutter, self._abort_shutter):
-            log.info("Closing dome...")
-            await self._change_motion_status(MotionStatus.PARKING)
-            await self.comm.send_event(RoofClosingEvent())
+            # end a running azimuth move, without waiting for its lock, so it can never delay closing
+            self._abort_move.set()
+            self._set_az = None
 
-            await self._send_close_dome()
-            time_attempt = time.time()
+            await self._run_shutter_action(
+                self._close_dome(),
+                aborted=exc.AbortedError("Closing the dome was aborted by another command."),
+                timed_out=exc.ParkError(f"Dome did not close within {MOTION_TIMEOUT:.0f}s."),
+            )
 
-            status = None
-            while status != 1:
-                if status == 4:
-                    log.error("Could not close dome.")
-                    await self._change_motion_status(MotionStatus.UNKNOWN)
-                    raise exc.ParkError("Could not close dome.")
+    async def _close_dome(self) -> None:
+        """Close the shutter and wait until it is closed."""
+        log.info("Closing dome...")
+        await self._change_motion_status(MotionStatus.PARKING)
+        await self.comm.send_event(RoofClosingEvent())
 
-                await event_wait(self._abort_shutter, 1)
-                try:
-                    status = await self._device.get("ShutterStatus")
-                    self._shutter = status
-                except ConnectionError:
-                    await self._change_motion_status(MotionStatus.UNKNOWN)
-                    raise exc.ParkError("Could not close dome.")
+        await self._send_close_dome()
+        time_attempt = time.time()
 
-                if time.time() - time_attempt > 10:
-                    await self._send_close_dome()
-                    time_attempt = time.time()
+        status = None
+        while status != 1:
+            if status == 4:
+                raise exc.ParkError("Could not close dome.")
 
-            log.info("Dome closed.")
-            await self._change_motion_status(MotionStatus.PARKED)
+            await asyncio.sleep(1)
+            try:
+                status = await self._device.get("ShutterStatus")
+                self._shutter = status
+            except ConnectionError:
+                raise exc.ParkError("Could not close dome.")
+
+            if time.time() - time_attempt > 10:
+                await self._send_close_dome()
+                time_attempt = time.time()
+
+        log.info("Dome closed.")
+        await self._change_motion_status(MotionStatus.PARKED)
 
     async def _move(self, az: float, abort: asyncio.Event) -> None:
         """Move the dome to the given azimuth."""
@@ -187,9 +219,13 @@ class AlpacaDome(BaseDome, FollowMixin):
             raise exc.MoveError("Could not move dome.")
 
         log_timer = 0
+        deadline = time.time() + MOTION_TIMEOUT
         while self._angular_distance(target_az, self._azimuth) > self._tolerance:
             if abort.is_set():
                 raise InterruptedError("Moving dome aborted.")
+            if time.time() > deadline:
+                await self._change_motion_status(MotionStatus.UNKNOWN)
+                raise exc.MoveError(f"Dome did not reach az={target_az:.2f} within {MOTION_TIMEOUT:.0f}s.")
 
             if log_timer == 0:
                 log.info(
@@ -202,9 +238,13 @@ class AlpacaDome(BaseDome, FollowMixin):
 
             await event_wait(abort, 1)
 
+        # aborted while arriving: the status now belongs to whoever aborted
+        if abort.is_set():
+            raise InterruptedError("Moving dome aborted.")
+
         log.info("Moved to az=%.2f.", target_az)
 
-    @timeout(1200000)
+    @timeout(300)
     async def move_altaz(self, alt: float, az: float, **kwargs: Any) -> None:
         """Moves to given coordinates."""
 
@@ -227,11 +267,19 @@ class AlpacaDome(BaseDome, FollowMixin):
         large_move = self._angular_distance(target_az, self._azimuth) > 2.0 * self._tolerance
         tracking = self.is_following and not large_move
 
-        async with LockWithAbort(self._lock_move, self._abort_move):
-            self._altitude = alt
-            await self._change_motion_status(MotionStatus.TRACKING if tracking else MotionStatus.SLEWING)
-            await self._move(target_az, self._abort_move)
-            await self._change_motion_status(MotionStatus.TRACKING if self.is_following else MotionStatus.POSITIONED)
+        try:
+            async with LockWithAbort(self._lock_move, self._abort_move):
+                self._altitude = alt
+                await self._change_motion_status(MotionStatus.TRACKING if tracking else MotionStatus.SLEWING)
+                await self._move(target_az, self._abort_move)
+                await self._change_motion_status(
+                    MotionStatus.TRACKING if self.is_following else MotionStatus.POSITIONED
+                )
+        except BaseException:
+            # not there, so the same target must not be ignored next time
+            if self._set_az == target_az:
+                self._set_az = None
+            raise
 
     async def stop_motion(self, device: str | None = None, **kwargs: Any) -> None:
         """Stop the motion."""
